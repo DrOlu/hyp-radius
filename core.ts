@@ -160,11 +160,21 @@ function sleep(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function stripControls(value: string): string {
+	let out = "";
+	for (const ch of value) {
+		const code = ch.charCodeAt(0);
+		out += code < 32 || code === 127 ? " " : ch;
+	}
+	return out;
+}
+
 /** Normalize and validate a box config (non-secret). */
 export function normalizeBox(input: BoxConfig): NormalizedBox {
-	const host = String(input.host ?? "").trim();
-	const username = String(input.username ?? "").trim();
+	const host = stripControls(String(input.host ?? "")).trim();
+	const username = stripControls(String(input.username ?? "")).trim();
 	if (host === "") throw new Error("host is required");
+	if (/[\s/\\?#@]/.test(host)) throw new Error("host must be a plain hostname or IP address");
 	if (username === "") throw new Error("username is required");
 	const https =
 		String(input.https ?? "false")
@@ -179,14 +189,17 @@ export function normalizeBox(input: BoxConfig): NormalizedBox {
 	if (rawTransport !== "ntlm" && rawTransport !== "basic" && rawTransport !== "kerberos") {
 		throw new Error("transport must be ntlm, basic or kerberos");
 	}
+	if (rawTransport === "basic" && !https) {
+		throw new Error("basic transport requires https=true (credentials must not cross plain HTTP)");
+	}
 	return {
 		host,
 		username,
-		domain: String(input.domain ?? "").trim(),
+		domain: stripControls(String(input.domain ?? "")).trim(),
 		port,
 		https,
 		transport: rawTransport,
-		label: String(input.label ?? "").trim() || host,
+		label: stripControls(String(input.label ?? "")).trim() || host,
 	};
 }
 
@@ -203,16 +216,39 @@ export function psQuote(value: string): string {
 	return `'${String(value).replaceAll("'", "''")}'`;
 }
 
-/** Extract a marked JSON object from PowerShell stdout. */
+/** Extract a marked JSON object printed as its own output line from PowerShell (ignores marker text echoed inside errors). */
 export function extractMarkedJson(stdout: string): unknown {
-	const start = stdout.lastIndexOf(MARK);
-	if (start < 0) throw new Error("WinRM output did not contain a result marker");
-	const from = start + MARK.length;
-	const end = stdout.indexOf(END, from);
-	if (end < 0) throw new Error("WinRM output did not contain an end marker");
-	const text = stdout.slice(from, end).trim();
+	const lines = String(stdout ?? "").split(/\r?\n/);
+	let at = -1;
+	for (let i = lines.length - 1; i >= 0; i -= 1) {
+		if ((lines[i] ?? "").trimStart().startsWith(MARK)) {
+			at = i;
+			break;
+		}
+	}
+	if (at < 0) throw new Error("WinRM output did not contain a result marker");
+	let text = (lines[at] ?? "").trimStart().slice(MARK.length);
+	const endOnLine = text.indexOf(END);
+	if (endOnLine >= 0) {
+		text = text.slice(0, endOnLine);
+	} else {
+		const rest: string[] = [text];
+		let closed = false;
+		for (let j = at + 1; j < lines.length; j += 1) {
+			const line = lines[j] ?? "";
+			const end = line.indexOf(END);
+			if (end >= 0) {
+				rest.push(line.slice(0, end));
+				closed = true;
+				break;
+			}
+			rest.push(line);
+		}
+		if (!closed) throw new Error("WinRM output did not contain an end marker");
+		text = rest.join("\n");
+	}
 	try {
-		return JSON.parse(text) as unknown;
+		return JSON.parse(text.trim()) as unknown;
 	} catch (e) {
 		throw new Error(`could not parse WinRM JSON result: ${e instanceof Error ? e.message : String(e)}`);
 	}
@@ -308,11 +344,14 @@ export function ensureGitScript(): string {
 		"    if ($asset) {",
 		"      $tmp = Join-Path $env:TEMP 'hyp-radius-git-installer.exe'",
 		"      Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $tmp",
-		"      Start-Process -FilePath $tmp -ArgumentList '/VERYSILENT', '/NORESTART', '/NOCANCEL', '/SP-', '/CLOSEAPPLICATIONS', '/RESTARTAPPLICATIONS' -Wait -PassThru | Out-Null",
+		"      $verify = Get-AuthenticodeSignature $tmp",
+		"      if ($verify.Status -ne 'Valid') { throw ('Git installer signature is not valid: ' + $verify.Status) }",
+		"      $proc = Start-Process -FilePath $tmp -ArgumentList '/VERYSILENT', '/NORESTART', '/NOCANCEL', '/SP-', '/CLOSEAPPLICATIONS', '/RESTARTAPPLICATIONS' -Wait -PassThru",
+		"      if ($proc.ExitCode -ne 0) { throw ('Git installer exited ' + $proc.ExitCode) }",
 		"      Remove-Item $tmp -Force -ErrorAction SilentlyContinue",
 		"      $method = 'direct'",
 		"    }",
-		"  } catch { $method = 'download-failed' }",
+		"  } catch { $method = 'direct-failed'; Remove-Item $tmp -Force -ErrorAction SilentlyContinue }",
 		"  $bash = Find-Bash",
 		"}",
 		"$out = @{ ok = ($null -ne $bash); gitBash = $bash; method = $method }",
@@ -565,8 +604,9 @@ export async function verifyBox(
 		}
 	}
 	if (online === undefined) online = insp.piEnvRelay === "connected";
+	const ok = insp.piEnvInstalled === true && online === true && listError === undefined;
 	return {
-		ok: true,
+		ok,
 		host: insp.host,
 		hostname: insp.hostname,
 		serverId: serverId || undefined,
@@ -576,7 +616,14 @@ export async function verifyBox(
 		version: insp.piEnvVersion,
 		taskState: insp.taskState,
 		gitBash: insp.gitBash,
-		error: listError === undefined ? undefined : `Radius list failed: ${listError}`,
+		error:
+			listError !== undefined
+				? `Radius list failed: ${listError}`
+				: insp.piEnvInstalled !== true
+					? "pi-env is not installed on the box"
+					: online !== true
+						? "pi-env is installed but not online"
+						: undefined,
 	};
 }
 
@@ -707,7 +754,7 @@ export async function provisionBox(
 		} while (Date.now() <= deadline + 250);
 	}
 	const online = machineOnline ?? relay === "connected";
-	const ok = installed && (online || relay === "connected");
+	const ok = installed && online === true;
 	return {
 		ok,
 		host: box.host,

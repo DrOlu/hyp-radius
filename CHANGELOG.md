@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.1.1] - 2026-12-25
+
+- **Security/false-positive fixes**: WinRM HTTPS validates server certificates by default (`HYP_RADIUS_INSECURE_TLS=1`
+  is an explicit lab opt-out); Basic auth over plain HTTP is refused; host/port/transport are validated in both core
+  and the Python helper; direct Git installs verify the Authenticode signature and installer exit code; Radius
+  provider calls time out after 60s; marker parsing ignores marker text echoed inside CLIXML errors.
+- **Verification state fix**: `verify` and `provision` now report `ok: false` when Radius reports offline, when
+  `pi-env` is missing, or when the Radius list fails — a local relay status of connected can no longer mask offline.
+- Audit appends are locked and one-line.
+- Tests: offline/not-installed verify, offline-vs-relay provision, basic/HTTP and host validation, marker echo parsing.
+
 ## [0.1.0] - 2026-12-25
 
 - Initial release.

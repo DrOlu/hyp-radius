@@ -573,3 +573,65 @@ it("segment gives duplicate labels unique card names", async () => {
 	assert.deepEqual(names, ["box", "box-2"]);
 	k.close();
 });
+
+it("rejects basic auth over plain HTTP and unsafe host strings", () => {
+	assert.throws(
+		() => normalizeBox({ host: "box", username: "Administrator", transport: "basic", https: "false" }),
+		/basic transport requires https=true/,
+	);
+	assert.equal(
+		normalizeBox({ host: "box", username: "Administrator", transport: "basic", https: "true" }).https,
+		true,
+	);
+	assert.throws(() => normalizeBox({ host: "box/path", username: "Administrator" }), /plain hostname/);
+	assert.throws(() => normalizeBox({ host: "box?x=1", username: "Administrator" }), /plain hostname/);
+});
+
+it("extractMarkedJson ignores marker text echoed inside an error line and keeps the real marker", () => {
+	const stdout = [
+		'<Objs><S S="Error">Write-Output \'@@RADIUS_JSON@@{"fake":true}@@RADIUS_END@@\'</S></Objs>',
+		`@@RADIUS_JSON@@{"real":1}@@RADIUS_END@@`,
+	].join("\r\n");
+	assert.deepEqual(extractMarkedJson(stdout), { real: 1 });
+	assert.throws(
+		() => extractMarkedJson('<S S="Error">Write-Output \'@@RADIUS_JSON@@{"fake":true}@@RADIUS_END@@\'</S>'),
+		/result marker/,
+	);
+});
+
+it("verify fails when the box is offline or pi-env is not installed", async () => {
+	const { k, ann, node } = await boxCase();
+	state.installed = true;
+	state.online = "offline";
+	state.relay = "connected";
+	let res: { ok?: boolean; online?: boolean; error?: string } | undefined;
+	await k.holding(ann, k.pi, node, async (ref, ctx) => {
+		res = (await ref.verify!({ password: "pw" }, ctx)) as typeof res;
+	});
+	assert.equal(res?.ok, false);
+	assert.equal(res?.online, false);
+	assert.match(String(res?.error), /not online/);
+	state.installed = false;
+	state.online = "online";
+	let res2: { ok?: boolean; error?: string } | undefined;
+	await k.holding(ann, k.pi, node, async (ref, ctx) => {
+		res2 = (await ref.verify!({ password: "pw" }, ctx)) as typeof res2;
+	});
+	assert.equal(res2?.ok, false);
+	assert.match(String(res2?.error), /not installed/);
+	k.close();
+});
+
+it("provision fails when Radius reports offline even if local relay state says connected", async () => {
+	const { k, ann, node } = await boxCase();
+	state.gitPresent = true;
+	state.online = "offline";
+	state.relay = "connected";
+	let res: ProvisionRes | undefined;
+	await k.holding(ann, k.pi, node, async (ref, ctx) => {
+		res = (await ref.provision!({ password: "pw", verifyTimeoutSec: 0 }, ctx)) as ProvisionRes;
+	});
+	assert.equal(res?.ok, false);
+	assert.equal(res?.online, false);
+	k.close();
+});

@@ -25,7 +25,7 @@ Every inspect/provision/verify appends a line to the shared hash-chained audit t
 
 - A Pi Roam server signed in to **Radius** (Global → Radius). Enrollment codes are minted with that owner access; no separate Radius API key is needed.
 - For the **Pi host**: Python 3 with `pywinrm` (`pip install pywinrm`) available as `python3` (or set `HYP_RADIUS_PYTHON` to the interpreter). The plugin ships `winrm_helper.py`.
-- The Windows target must expose **WinRM** (HTTP 5985 or HTTPS 5986) to the Pi host. In enterprise domains you can use a domain-qualified username (`CORP\user`), UPN (`user@domain`), or the `domain` field; NTLM is the default transport and `basic`/`kerberos` are selectable.
+- The Windows target must expose **WinRM** (HTTP 5985 or HTTPS 5986) to the Pi host. In enterprise domains you can use a domain-qualified username (`CORP\user`), UPN (`user@domain`), or the `domain` field; NTLM is the default transport and `basic`/`kerberos` are selectable. `basic` requires HTTPS, and HTTPS validates the server certificate by default (set `HYP_RADIUS_INSECURE_TLS=1` only for an explicit lab opt-out). `verify` returns `ok: false` when `pi-env` is absent or Radius reports the machine offline; `provision` only succeeds when the machine is online. Direct Git installs verify the Authenticode signature before running the installer.
 - The Windows user must be a local/domain administrator (WinRM + scheduled task + Git install).
 - Outbound HTTPS from the target to `https://radius.pi.dev` and the Pi's machine is online at Radius.
 

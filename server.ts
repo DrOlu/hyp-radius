@@ -1,7 +1,16 @@
 // The hyp-radius server facet: a box thing (WinRM provisioning of Radius's pi-env, inspect/verify/result), a quiet
 // Radius workspace kind, and a deployment thing that creates a Radius workspace and provisions/segments boxes in it.
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import {
+	appendFileSync,
+	closeSync,
+	existsSync,
+	mkdirSync,
+	openSync,
+	readFileSync,
+	statSync,
+	unlinkSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { arr, defineFacet, method, obj, plugin, str } from "@earendil-works/pi-roam/v1";
@@ -67,6 +76,7 @@ function providerFromAccess(access: RadiusAccessValue | undefined, ctx: unknown)
 				method: "POST",
 				headers: { Authorization: await authHeader(), "Content-Type": "application/json" },
 				body: JSON.stringify(body),
+				signal: AbortSignal.timeout(60000),
 			});
 			if (!res.ok) {
 				const text = (await res.text()).slice(0, 200);
@@ -84,6 +94,7 @@ function providerFromAccess(access: RadiusAccessValue | undefined, ctx: unknown)
 		async listMachines(): Promise<ListedMachine[]> {
 			const res = await fetch(`${gateway}/v1/pi/servers?kind=env`, {
 				headers: { Authorization: await authHeader() },
+				signal: AbortSignal.timeout(60000),
 			});
 			if (!res.ok) throw new Error(`HTTP ${String(res.status)}`);
 			const data = (await res.json()) as { servers?: Array<Record<string, unknown>> };
@@ -117,29 +128,82 @@ function hashOf(
 		.digest("hex");
 }
 
+/** One-line audit text: control characters become spaces, runs collapse, and the text is capped. */
+function auditText(value: string, max = 300): string {
+	let out = "";
+	for (const ch of String(value ?? "")) {
+		const code = ch.charCodeAt(0);
+		out += code < 32 || code === 127 ? " " : ch;
+	}
+	return out.replace(/\s+/g, " ").trim().slice(0, max);
+}
+
+/** Serialize audit appends across calls/processes with a lock file; stale locks older than 10s are cleared. */
+function withAuditLock<T>(path: string, fn: () => T): T | undefined {
+	const lock = `${path}.lock`;
+	let fd: number | undefined;
+	const deadline = Date.now() + 2000;
+	while (fd === undefined && Date.now() < deadline) {
+		try {
+			fd = openSync(lock, "wx");
+		} catch {
+			try {
+				if (Date.now() - statSync(lock).mtimeMs > 10000) unlinkSync(lock);
+			} catch {
+				// another writer may have released it
+			}
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+		}
+	}
+	if (fd === undefined) return undefined;
+	try {
+		return fn();
+	} finally {
+		try {
+			closeSync(fd);
+		} catch {
+			// ignore
+		}
+		try {
+			unlinkSync(lock);
+		} catch {
+			// ignore
+		}
+	}
+}
+
 function appendAudit(action: string, subject: string, detail: string, actor: string): void {
 	try {
 		const path = auditPath();
 		mkdirSync(dirname(path), { recursive: true });
-		let prev = GENESIS;
-		let seq = 0;
-		if (existsSync(path)) {
-			const lines = readFileSync(path, "utf8")
-				.split("\n")
-				.filter((l) => l.trim() !== "");
-			const last = lines[lines.length - 1];
-			if (last !== undefined) {
-				try {
-					const j = JSON.parse(last) as Json;
-					seq = Number(j.seq ?? 0);
-					prev = String(j.hash ?? GENESIS);
-				} catch {
-					// continue numbering
+		withAuditLock(path, () => {
+			let prev = GENESIS;
+			let seq = 0;
+			if (existsSync(path)) {
+				const lines = readFileSync(path, "utf8")
+					.split("\n")
+					.filter((l) => l.trim() !== "");
+				const last = lines[lines.length - 1];
+				if (last !== undefined) {
+					try {
+						const j = JSON.parse(last) as Json;
+						seq = Number(j.seq ?? 0);
+						prev = String(j.hash ?? GENESIS);
+					} catch {
+						// continue numbering
+					}
 				}
 			}
-		}
-		const e = { seq: seq + 1, at: Date.now(), actor, action, subject, detail: detail.slice(0, 300) };
-		appendFileSync(path, `${JSON.stringify({ ...e, prev, hash: hashOf(prev, e) })}\n`);
+			const e = {
+				seq: seq + 1,
+				at: Date.now(),
+				actor: auditText(actor, 120),
+				action: auditText(action, 200),
+				subject: auditText(subject, 200),
+				detail: auditText(detail, 300),
+			};
+			appendFileSync(path, `${JSON.stringify({ ...e, prev, hash: hashOf(prev, e) })}\n`);
+		});
 	} catch {
 		// best effort
 	}

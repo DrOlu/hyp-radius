@@ -1,6 +1,6 @@
 {
 	"name": "hyp-radius",
-	"version": "0.1.1",
+	"version": "0.1.2",
 	"description": "Pi Roam plugin: provision Radius (pi-env) on remote Windows boxes through WinRM — Git Bash bootstrap, one-time Radius enrollment, persistent agent service, verification, audit and quiet Radius workspaces for machine segmentation.",
 	"keywords": [
 		"pi-roam",

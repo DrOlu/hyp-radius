@@ -210,6 +210,9 @@ it("normalizes box input, domain-qualifies usernames and quotes PowerShell safel
 	assert.throws(() => normalizeBox({ host: "", username: "x" }), /host/);
 	assert.throws(() => normalizeBox({ host: "h", username: "" }), /username/);
 	assert.throws(() => normalizeBox({ host: "h", username: "u", port: "99999" }), /port/);
+	assert.throws(() => normalizeBox({ host: "h", username: "u", port: "0x10" }), /port/);
+	assert.throws(() => normalizeBox({ host: "h", username: "u", port: "12a" }), /port/);
+	assert.throws(() => normalizeBox({ host: "::1", username: "u" }), /plain hostname/);
 	assert.throws(() => normalizeBox({ host: "h", username: "u", transport: "bogus" }), /transport/);
 });
 
@@ -524,6 +527,72 @@ it("verify reports the saved online state from Radius and audits the check", asy
 	const e = entries()[0];
 	assert.equal(e.action, "radius.verify");
 	assert.match(e.detail, /online/);
+	k.close();
+});
+
+it("verify reports an unknown online state when the Radius list fails instead of trusting the local relay", async () => {
+	const { k, ann, node } = await boxCase();
+	state.installed = true;
+	state.relay = "connected";
+	setRadiusProviderForTests({
+		enroll: async () => {
+			throw new Error("not used");
+		},
+		listMachines: async () => {
+			throw new Error("list down");
+		},
+	});
+	let res: { ok?: boolean; online?: boolean; relay?: string; error?: string } | undefined;
+	await k.holding(ann, k.pi, node, async (ref, ctx) => {
+		res = (await ref.verify!({ password: "pw" }, ctx)) as typeof res;
+	});
+	assert.equal(res?.ok, false);
+	assert.equal(res?.online, undefined);
+	assert.equal(res?.relay, "connected");
+	assert.match(String(res?.error), /Radius list failed: list down/);
+	k.close();
+});
+
+it("provision stays not-ok when the Radius list fails even if the local relay reports connected", async () => {
+	const { k, ann, node } = await boxCase();
+	setRadiusProviderForTests({
+		enroll: async ({ serverId }) => ({
+			code: "CODE",
+			gateway: "https://radius.pi.dev",
+			server_id: serverId ?? SERVER_ID,
+			install: { ps1: "& install" },
+		}),
+		listMachines: async () => {
+			throw new Error("list down");
+		},
+	});
+	state.relay = "connected";
+	let res: ProvisionRes | undefined;
+	await k.holding(ann, k.pi, node, async (ref, ctx) => {
+		res = (await ref.provision!({ password: "pw", verifyTimeoutSec: 0 }, ctx)) as ProvisionRes;
+	});
+	assert.equal(res?.ok, false);
+	assert.equal(res?.online, undefined);
+	assert.match(String(res?.error), /Radius list failed: list down/);
+	k.close();
+});
+
+it("refuses a deployment provision with zero boxes without creating a workspace", async () => {
+	const k = await kindServer(
+		{ name: radiusPlugin.name, root: ROOT, server: nodeServer },
+		RadiusDeploymentKind,
+		context,
+	);
+	const ann = await k.person("Ann");
+	const dep = await k.thingIn(k.pi, "rollout", { label: "Empty" });
+	await k.role(k.pi, dep, { kind: "person", person: ann.person }, "participant");
+	let out: { ok?: boolean; error?: string } | undefined;
+	await k.holding(ann, k.pi, dep, async (ref, ctx) => {
+		out = (await ref.provision!({ workspaceName: "No-Boxes", boxes: [] }, ctx)) as typeof out;
+	});
+	assert.equal(out?.ok, false);
+	assert.match(String(out?.error), /no boxes to provision/);
+	assert.equal(entries()[0]?.action, "radius.provision");
 	k.close();
 });
 

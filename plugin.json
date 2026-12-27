@@ -1,7 +1,7 @@
 {
 	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
 	"name": "hyp.radius",
-	"version": "0.1.1",
+	"version": "0.1.2",
 	"title": "Radius provisioning",
 	"description": "Provision Radius's pi-env agent on remote Windows boxes over WinRM, automate one-time enrollment and persistent service setup (including enterprise domains), verify machines online, and segment machines into quiet Radius workspaces."
 }

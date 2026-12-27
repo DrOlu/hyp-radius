@@ -1,3 +1,13 @@
+## [0.1.2] - 2026-12-27
+
+- **False-positive/edge-case fixes**: failed Radius list is an unknown online state (ok false, online omitted) in both
+  verify and provision; strict port/host validation (no hex/colon/out-of-range); JS-side WinRM helper timeout with kill and
+  secret scrubbing in errors; deleted box results cleaned; box provision without Radius access is stored and audited;
+  deployment provision refuses zero boxes and audits the failure. The box view loads its stored result, blocks concurrent
+  actions, pairs passwords per non-empty line (preserving spaces) and reports malformed box lines/mismatched password
+  counts instead of silently dropping targets; make form validates https/transport/port/basic-HTTPS combinations.
+- Tests: list-failure verify/provision, zero-box deployment, stored-result view and pairing helpers, updated validations.
+
 # Changelog
 
 ## [0.1.1] - 2026-12-25

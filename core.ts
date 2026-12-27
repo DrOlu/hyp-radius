@@ -174,13 +174,14 @@ export function normalizeBox(input: BoxConfig): NormalizedBox {
 	const host = stripControls(String(input.host ?? "")).trim();
 	const username = stripControls(String(input.username ?? "")).trim();
 	if (host === "") throw new Error("host is required");
-	if (/[\s/\\?#@]/.test(host)) throw new Error("host must be a plain hostname or IP address");
+	if (/[\s/\\?#@:]/.test(host)) throw new Error("host must be a plain hostname or IPv4 address");
 	if (username === "") throw new Error("username is required");
 	const https =
 		String(input.https ?? "false")
 			.trim()
 			.toLowerCase() === "true";
 	const rawPort = String(input.port ?? "").trim();
+	if (rawPort !== "" && !/^[0-9]+$/.test(rawPort)) throw new Error("port must be an integer 1-65535");
 	const port = rawPort === "" ? (https ? 5986 : 5985) : Number(rawPort);
 	if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("port must be 1-65535");
 	const rawTransport = String(input.transport ?? "ntlm")
@@ -439,6 +440,10 @@ function safeErrorText(text: string): string {
 	return t.length > 300 ? t.slice(t.length - 300) : t;
 }
 
+function scrubSecret(text: string, secret: string): string {
+	return secret === "" ? text : text.split(secret).join("[redacted]");
+}
+
 /** Run PowerShell on the Windows box via the Python WinRM helper (or the test override). */
 export async function runWinrm(target: WinrmTarget, script: string, timeoutSec: number): Promise<WinrmResult> {
 	const runner = winrmOverride;
@@ -458,36 +463,64 @@ export async function runWinrm(target: WinrmTarget, script: string, timeoutSec: 
 		const child = spawn(python, [helperFile()], { stdio: ["pipe", "pipe", "pipe"] });
 		let out = "";
 		let err = "";
+		let settled = false;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const finish = (fn: () => void) => {
+			if (settled) return;
+			settled = true;
+			if (timer !== undefined) clearTimeout(timer);
+			fn();
+		};
+		const scrub = (text: string) => scrubSecret(text, target.password);
+		// The helper enforces the WinRM read timeout, but a wedged child process must not hold the call forever.
+		const waitSec = Math.max(10, Math.min(900, Number.isFinite(timeoutSec) ? timeoutSec : 60));
+		timer = setTimeout(
+			() => {
+				try {
+					child.kill("SIGKILL");
+				} catch {
+					// already gone
+				}
+				finish(() => reject(new Error(`WinRM helper timed out after ${String(waitSec)}s`)));
+			},
+			(waitSec + 30) * 1000,
+		);
 		child.stdout.on("data", (b: Buffer) => {
 			out += b.toString("utf8");
 		});
 		child.stderr.on("data", (b: Buffer) => {
 			err += b.toString("utf8");
 		});
-		child.on("error", (e) => reject(new Error(`could not start WinRM helper: ${e.message}`)));
+		child.on("error", (e) => finish(() => reject(new Error(`could not start WinRM helper: ${e.message}`))));
 		child.on("close", () => {
 			const text = out.trim();
 			const start = text.indexOf("{");
 			if (start < 0) {
-				reject(new Error(`WinRM helper failed: ${safeErrorText(err) || "no output"}`));
+				finish(() => reject(new Error(`WinRM helper failed: ${scrub(safeErrorText(err) || "no output")}`)));
 				return;
 			}
 			let parsed: Record<string, unknown>;
 			try {
 				parsed = JSON.parse(text.slice(start)) as Record<string, unknown>;
 			} catch {
-				reject(new Error(`WinRM helper returned invalid JSON: ${safeErrorText(text)}`));
+				finish(() => reject(new Error(`WinRM helper returned invalid JSON: ${scrub(safeErrorText(text))}`)));
+				return;
+			}
+			if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+				finish(() => reject(new Error("WinRM helper returned an unexpected result")));
 				return;
 			}
 			if (parsed.ok !== true) {
-				reject(new Error(`WinRM failed: ${String(parsed.error ?? "unknown error")}`));
+				finish(() => reject(new Error(`WinRM failed: ${scrub(String(parsed.error ?? "unknown error"))}`)));
 				return;
 			}
-			resolve({
-				stdout: String(parsed.stdout ?? ""),
-				stderr: String(parsed.stderr ?? ""),
-				statusCode: Number(parsed.statusCode ?? 0),
-			});
+			finish(() =>
+				resolve({
+					stdout: String(parsed.stdout ?? ""),
+					stderr: String(parsed.stderr ?? ""),
+					statusCode: Number(parsed.statusCode ?? 0),
+				}),
+			);
 		});
 		child.stdin.end(payload);
 	});
@@ -589,7 +622,8 @@ export async function verifyBox(
 ): Promise<VerifyResult> {
 	const insp = await inspectBox(boxInput, password, opts.timeoutSec ?? 60);
 	if (!insp.ok) return { ok: false, host: insp.host, error: insp.error };
-	const serverId = opts.serverId ?? insp.piEnvServerId ?? "";
+	const requestedServerId = String(opts.serverId ?? "").trim();
+	const serverId = requestedServerId !== "" ? requestedServerId : insp.piEnvServerId || "";
 	let online: boolean | undefined;
 	let listError: string | undefined;
 	const p = provider ?? providerOverride;
@@ -603,7 +637,8 @@ export async function verifyBox(
 			listError = e instanceof Error ? e.message : String(e);
 		}
 	}
-	if (online === undefined) online = insp.piEnvRelay === "connected";
+	// A failed Radius list is an unknown online state, not the local relay's optimistic guess.
+	if (online === undefined && listError === undefined) online = insp.piEnvRelay === "connected";
 	const ok = insp.piEnvInstalled === true && online === true && listError === undefined;
 	return {
 		ok,
@@ -753,8 +788,8 @@ export async function provisionBox(
 			await sleep(Math.min(2000, Math.max(250, deadline - Date.now())));
 		} while (Date.now() <= deadline + 250);
 	}
-	const online = machineOnline ?? relay === "connected";
-	const ok = installed && online === true;
+	const online = machineOnline ?? (radiusListError === undefined ? relay === "connected" : undefined);
+	const ok = installed && online === true && radiusListError === undefined;
 	return {
 		ok,
 		host: box.host,
@@ -769,12 +804,12 @@ export async function provisionBox(
 		taskState,
 		taskError,
 		error:
-			ok === true
-				? radiusListError === undefined
+			radiusListError !== undefined
+				? `Radius list failed: ${radiusListError}`
+				: ok === true
 					? undefined
-					: `Radius list failed: ${radiusListError}`
-				: installed === false
-					? "pi-env was not installed on the box"
-					: (radiusListError ?? "pi-env installed but not online yet"),
+					: installed === false
+						? "pi-env was not installed on the box"
+						: "pi-env installed but not online yet",
 	};
 }

@@ -8,7 +8,7 @@ import { type PageStandIns, pageStandIns, standIn, standInValue } from "@earendi
 import { PageView, usePageView } from "@earendil-works/pi-roam/v1/web";
 import { waitFor } from "@testing-library/dom";
 import { RadiusBoxKind, RadiusBoxView } from "../contract.ts";
-import web from "../web.tsx";
+import web, { parseBoxesDetailed, passwordLines } from "../web.tsx";
 
 const pi = ids.workspace("pi");
 const box = ids.thing("b1", RadiusBoxKind);
@@ -72,11 +72,18 @@ beforeEach(async () => {
 });
 afterEach(() => page.close(context));
 
+it("loads the stored result on open", async () => {
+	await page.screen.findByText(/EC2AMAZ-TEST/);
+	assert.equal((await page.screen.findByText("Last result")) !== null, true);
+	assert.deepEqual(page.errors, []);
+});
+
 it("shows the box configuration and last result; actions require a password", async () => {
 	await page.screen.findByText("AWS Windows Server 2022");
 	await page.screen.findByText("44.197.31.152");
 	await page.screen.findByText("CORP\\Administrator");
 	await page.screen.findByText("http · 5985 · ntlm");
+	await page.screen.findByText(/EC2AMAZ-TEST/);
 	const inspect = (await page.screen.findByRole("button", { name: "Inspect" })) as HTMLButtonElement;
 	const provision = (await page.screen.findByRole("button", { name: "Install Radius" })) as HTMLButtonElement;
 	assert.equal(inspect.disabled, true);
@@ -85,7 +92,7 @@ it("shows the box configuration and last result; actions require a password", as
 	await page.user.type(password, "s3cret!");
 	await waitFor(() => assert.equal(inspect.disabled, false));
 	await page.user.click(inspect);
-	await page.screen.findByText(/EC2AMAZ-TEST/);
+	await waitFor(() => assert.equal(seen.length, 1));
 	assert.deepEqual(seen, [{ method: "inspect", password: "s3cret!" }]);
 	await page.user.click(provision);
 	await page.screen.findByText(/"serverId": "s-1"/);
@@ -94,6 +101,16 @@ it("shows the box configuration and last result; actions require a password", as
 	await waitFor(() => assert.equal(seen.length, 3));
 	assert.deepEqual(seen[2], { method: "verify", password: "s3cret!" });
 	assert.deepEqual(page.errors, []);
+});
+
+it("reports malformed deployment lines and preserves password spaces when pairing", () => {
+	const parsed = parseBoxesDetailed("h1,u1,corp,one\n\nmissing-user\nh2,u2");
+	assert.deepEqual(parsed.boxes, [
+		{ host: "h1", username: "u1", domain: "corp", label: "one" },
+		{ host: "h2", username: "u2" },
+	]);
+	assert.deepEqual(parsed.invalidLines, [3]);
+	assert.deepEqual(passwordLines(" p w \n\nsecond\n"), [" p w ", "second"]);
 });
 
 it("with Read alone, shows the box but hides inspect/provision/verify and the password field", async () => {

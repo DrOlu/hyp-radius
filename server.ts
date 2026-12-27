@@ -225,6 +225,7 @@ const Results = radiusPlugin.local("results", {
 	members: {
 		get: method(obj({ thing: str() }), obj({ entry: str() })),
 		put: method(obj({ thing: str(), entry: str() })),
+		remove: method(obj({ thing: str() })),
 	},
 });
 
@@ -292,6 +293,14 @@ export default defineFacet((host) => {
 					const existing = list.find((e) => e.thing === thing);
 					if (existing !== undefined) existing.entry = entry;
 					else list.push({ thing, entry });
+				}, ctx as never);
+				return null;
+			},
+			remove: async ({ thing }: { thing: string }, ctx: unknown) => {
+				await doc.change((draft) => {
+					draft.entries = (draft.entries as Array<{ thing: string; entry: string }>).filter(
+						(e) => e.thing !== thing,
+					);
 				}, ctx as never);
 				return null;
 			},
@@ -387,11 +396,14 @@ export default defineFacet((host) => {
 					const cfg = config();
 					const provider = providerFor(ctx);
 					if (provider === undefined) {
-						return {
+						const failed = {
 							ok: false,
 							host: cfg.host,
 							error: "Radius access is unavailable; sign this Pi in to Radius first",
 						};
+						await save(ctx, { kind: "provision", at: new Date().toISOString(), ...failed });
+						appendAudit("radius.provision", cfg.host, `error: ${failed.error}`, actor());
+						return failed;
 					}
 					const mode =
 						args.serviceAccount === "user" || args.serviceAccount === "system" ? args.serviceAccount : "auto";
@@ -448,6 +460,13 @@ export default defineFacet((host) => {
 					}
 				},
 			};
+		},
+		deleted: async (thing, ctx) => {
+			try {
+				await (await ctx.get(Results, {})).remove({ thing }, ctx);
+			} catch {
+				// stored result cleanup is best effort
+			}
 		},
 	});
 
@@ -530,9 +549,15 @@ export default defineFacet((host) => {
 					{ workspaceName, boxes }: { workspaceName: string; boxes: Array<Record<string, unknown>> },
 					ctx: unknown,
 				) => {
+					if (boxes.length === 0) {
+						appendAudit("radius.provision", workspaceName, "error: no boxes to provision", actor());
+						return { ok: false, error: "no boxes to provision" };
+					}
 					const provider = providerFor(ctx);
 					if (provider === undefined) {
-						return { ok: false, error: "Radius access is unavailable; sign this Pi in to Radius first" };
+						const error = "Radius access is unavailable; sign this Pi in to Radius first";
+						appendAudit("radius.provision", workspaceName, `error: ${error}`, actor());
+						return { ok: false, error };
 					}
 					const made = await makeWorkspaceAndBoxes(ctx, workspaceName, boxes);
 					const results: Array<Record<string, unknown>> = [];

@@ -20,7 +20,7 @@ import {
 	type WorkspaceViewProps,
 	workspacePage,
 } from "@earendil-works/pi-roam/v1/web";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
 	RadiusBoxKind,
 	RadiusBoxView,
@@ -110,6 +110,14 @@ function BoxMake({
 		transTrim === "ntlm" || transTrim === "basic" || transTrim === "kerberos"
 			? (transTrim as "ntlm" | "basic" | "kerberos")
 			: undefined;
+	const httpsInvalid = httpsTrim !== "" && httpsVal === undefined;
+	const transportInvalid = transTrim !== "" && transVal === undefined;
+	const portTrim = port.trim();
+	const portValue = Number(portTrim);
+	const portInvalid =
+		portTrim !== "" &&
+		(!/^[0-9]+$/.test(portTrim) || !Number.isInteger(portValue) || portValue < 1 || portValue > 65535);
+	const effectiveHttps = httpsTrim === "true";
 	useMakeState(
 		onState,
 		() =>
@@ -117,19 +125,40 @@ function BoxMake({
 				? { kind: "missing", line: t("boxMakeMissingHost") }
 				: u === ""
 					? { kind: "missing", line: t("boxMakeMissingUser") }
-					: {
-							kind: "ready",
-							input: {
-								host: h,
-								username: u,
-								...(domain.trim() !== "" ? { domain: domain.trim() } : {}),
-								...(port.trim() !== "" ? { port: port.trim() } : {}),
-								...(httpsVal !== undefined ? { https: httpsVal } : {}),
-								...(transVal !== undefined ? { transport: transVal } : {}),
-								...(label.trim() !== "" ? { label: label.trim() } : {}),
-							},
-						},
-		[h, u, domain, port, label, t, httpsVal, transVal],
+					: httpsInvalid
+						? { kind: "missing", line: t("boxMakeInvalidHttps") }
+						: transportInvalid
+							? { kind: "missing", line: t("boxMakeInvalidTransport") }
+							: portInvalid
+								? { kind: "missing", line: t("boxMakeInvalidPort") }
+								: transVal === "basic" && !effectiveHttps
+									? { kind: "missing", line: t("boxMakeBasicNeedsHttps") }
+									: {
+											kind: "ready",
+											input: {
+												host: h,
+												username: u,
+												...(domain.trim() !== "" ? { domain: domain.trim() } : {}),
+												...(portTrim !== "" ? { port: portTrim } : {}),
+												...(httpsVal !== undefined ? { https: httpsVal } : {}),
+												...(transVal !== undefined ? { transport: transVal } : {}),
+												...(label.trim() !== "" ? { label: label.trim() } : {}),
+											},
+										},
+		[
+			h,
+			u,
+			domain,
+			portTrim,
+			label,
+			t,
+			httpsVal,
+			transVal,
+			httpsInvalid,
+			transportInvalid,
+			portInvalid,
+			effectiveHttps,
+		],
 	);
 	return (
 		<RowList>
@@ -191,6 +220,7 @@ function BoxScreen({
 	held,
 }: ThingViewProps<typeof RadiusBoxKind, ["host", "username", "domain", "port", "https", "transport", "label"]>) {
 	const d = held.data as unknown as BoxData;
+	const read = held.can.read;
 	const operate = held.can.operate as unknown as
 		| {
 				inspect?: (args: { password: string; timeoutSec?: number }, ctx: unknown) => Promise<unknown>;
@@ -209,13 +239,34 @@ function BoxScreen({
 	const [error, setError] = useState<string | null>(null);
 	const [busy, setBusy] = useState<string | null>(null);
 
+	// Show the last stored inspect/provision/verify result on open, without replacing a newer live result.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: load once when the read tick is there
+	useEffect(() => {
+		if (read === undefined) return;
+		let cancelled = false;
+		void (async () => {
+			const r = await action.overlap((ctx) =>
+				(read as unknown as { result: (a: object, c: unknown) => Promise<unknown> }).result({}, ctx),
+			);
+			if (!cancelled && r.kind === "done" && r.value !== null && r.value !== undefined) {
+				setResult((previous) => previous ?? (r.value as ResultT));
+			}
+		})();
+		return () => {
+			cancelled = true;
+		};
+	}, []);
+
 	const run = async (label: string, fn: (ctx: unknown) => Promise<unknown>) => {
+		if (busy !== null) return;
 		setBusy(label);
 		setError(null);
 		const r = await action.overlap(fn);
 		setBusy(null);
-		if (r.kind === "done") setResult((r.value ?? { ok: true }) as ResultT);
-		else if (r.kind === "failed") setError(r.error);
+		if (r.kind === "done") {
+			if (r.value === null || r.value === undefined) setError(t("boxActionUnavailable"));
+			else setResult(r.value as ResultT);
+		} else if (r.kind === "failed") setError(r.error);
 	};
 
 	const canOperate = operate !== undefined && password.trim() !== "";
@@ -234,6 +285,8 @@ function BoxScreen({
 				<Stack gap="small">
 					<input
 						data-box-password
+						aria-label={t("boxPassword")}
+						autoComplete="off"
 						placeholder={t("boxPasswordPlaceholder")}
 						type="password"
 						value={password}
@@ -241,6 +294,7 @@ function BoxScreen({
 					/>
 					<input
 						data-box-server-id
+						aria-label={t("boxServerId")}
 						placeholder={t("boxServerIdPlaceholder")}
 						value={serverId}
 						onChange={(e) => setServerId(e.currentTarget.value)}
@@ -248,7 +302,7 @@ function BoxScreen({
 					<Stack direction="row" gap="small">
 						<Button
 							data-box-inspect
-							disabled={!canOperate}
+							disabled={!canOperate || busy !== null}
 							pending={busy === "inspect"}
 							onClick={() =>
 								void run("inspect", (ctx) =>
@@ -260,7 +314,7 @@ function BoxScreen({
 						</Button>
 						<Button
 							data-box-provision
-							disabled={!canOperate}
+							disabled={!canOperate || busy !== null}
 							pending={busy === "provision"}
 							onClick={() =>
 								void run("provision", (ctx) =>
@@ -282,7 +336,7 @@ function BoxScreen({
 						</Button>
 						<Button
 							data-box-verify
-							disabled={!canOperate}
+							disabled={!canOperate || busy !== null}
 							pending={busy === "verify"}
 							onClick={() =>
 								void run("verify", (ctx) =>
@@ -328,21 +382,31 @@ function DeploymentMake({ onState, prefill }: MakeProps<{ label?: string }>) {
 
 type ParsedBox = { host: string; username: string; domain?: string; label?: string };
 
-function parseBoxes(text: string): ParsedBox[] {
-	const rows: ParsedBox[] = [];
-	for (const raw of text.split("\n")) {
+/** Parse one box per non-empty line; lines missing host or username are reported instead of dropped silently. */
+export function parseBoxesDetailed(text: string): { boxes: ParsedBox[]; invalidLines: number[] } {
+	const boxes: ParsedBox[] = [];
+	const invalidLines: number[] = [];
+	for (const [index, raw] of text.split(/\r?\n/).entries()) {
 		const line = raw.trim();
 		if (line === "") continue;
 		const parts = line.split(/[|,]/).map((p) => p.trim());
 		const host = parts[0] ?? "";
 		const username = parts[1] ?? "";
-		if (host === "" || username === "") continue;
+		if (host === "" || username === "") {
+			invalidLines.push(index + 1);
+			continue;
+		}
 		const row: ParsedBox = { host, username };
 		if (parts[2] !== undefined && parts[2] !== "") row.domain = parts[2];
 		if (parts[3] !== undefined && parts[3] !== "") row.label = parts[3];
-		rows.push(row);
+		boxes.push(row);
 	}
-	return rows;
+	return { boxes, invalidLines };
+}
+
+/** One password per box: blank lines are ignored and surrounding spaces are preserved as part of the password. */
+export function passwordLines(text: string): string[] {
+	return text.split(/\r?\n/).filter((line) => line !== "");
 }
 
 /** Deployment card: make a quiet Radius workspace, add box cards and optionally provision them all. */
@@ -366,12 +430,15 @@ function DeploymentScreen({ held }: ThingViewProps<typeof RadiusDeploymentKind, 
 	const [busy, setBusy] = useState<string | null>(null);
 
 	const run = async (label: string, fn: (ctx: unknown) => Promise<unknown>) => {
+		if (busy !== null) return;
 		setBusy(label);
 		setError(null);
 		const r = await action.overlap(fn);
 		setBusy(null);
-		if (r.kind === "done") setResult((r.value ?? { ok: true }) as ResultT);
-		else if (r.kind === "failed") setError(r.error);
+		if (r.kind === "done") {
+			if (r.value === null || r.value === undefined) setError(t("boxActionUnavailable"));
+			else setResult(r.value as ResultT);
+		} else if (r.kind === "failed") setError(r.error);
 	};
 
 	if (operate === undefined) {
@@ -382,22 +449,26 @@ function DeploymentScreen({ held }: ThingViewProps<typeof RadiusDeploymentKind, 
 			</Stack>
 		);
 	}
-	const boxes = parseBoxes(boxesText);
-	const passwords = passwordsText.split("\n").map((p) => p.trim());
+	const parsed = parseBoxesDetailed(boxesText);
+	const boxes = parsed.boxes;
+	const passwords = passwordLines(passwordsText);
 	const withPasswords = boxes.map((b, i) => ({ ...b, password: passwords[i] ?? "" }));
-	const ready = name.trim() !== "" && boxes.length > 0;
-	const provisionReady = ready && withPasswords.every((b) => b.password !== "");
+	const ready = name.trim() !== "" && boxes.length > 0 && parsed.invalidLines.length === 0;
+	const passwordsMatch = boxes.length > 0 && passwords.length === boxes.length;
+	const provisionReady = ready && passwordsMatch;
 	return (
 		<Stack gap="small">
 			<Text data-deploy-label>{held.data.label || t("deployKindTitle")}</Text>
 			<input
 				data-deploy-workspace
+				aria-label={t("deployWorkspaceLabel")}
 				placeholder={t("deployWorkspacePlaceholder")}
 				value={name}
 				onChange={(e) => setName(e.currentTarget.value)}
 			/>
 			<textarea
 				data-deploy-boxes
+				aria-label={t("deployBoxesLabel")}
 				placeholder={t("deployBoxesPlaceholder")}
 				rows={3}
 				value={boxesText}
@@ -405,15 +476,22 @@ function DeploymentScreen({ held }: ThingViewProps<typeof RadiusDeploymentKind, 
 			/>
 			<textarea
 				data-deploy-passwords
+				aria-label={t("deployPasswordsLabel")}
 				placeholder={t("deployPasswordsPlaceholder")}
 				rows={2}
 				value={passwordsText}
 				onChange={(e) => setPasswordsText(e.currentTarget.value)}
 			/>
+			{parsed.invalidLines.length > 0 && (
+				<Text data-deploy-invalid>{t("deployInvalidLines", parsed.invalidLines.join(", "))}</Text>
+			)}
+			{passwordsText.trim() !== "" && boxes.length > 0 && !passwordsMatch && (
+				<Text data-deploy-password-count>{t("deployPasswordCount", passwords.length, boxes.length)}</Text>
+			)}
 			<Stack direction="row" gap="small">
 				<Button
 					data-deploy-segment
-					disabled={!ready}
+					disabled={!ready || busy !== null}
 					pending={busy === "segment"}
 					onClick={() =>
 						void run("segment", (ctx) =>
@@ -425,7 +503,7 @@ function DeploymentScreen({ held }: ThingViewProps<typeof RadiusDeploymentKind, 
 				</Button>
 				<Button
 					data-deploy-provision
-					disabled={!provisionReady}
+					disabled={!provisionReady || busy !== null}
 					pending={busy === "provision"}
 					onClick={() =>
 						void run("provision", (ctx) =>
